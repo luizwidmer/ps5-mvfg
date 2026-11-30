@@ -69,6 +69,11 @@ static const struct fw_profile FW_PROFILES[] = {
      * timeouts or command-build failures. Short session, visual quality unconfirmed: tested stays 0.
      * Base-console builds require SF_POOL_BYTES=0 and the base PS5 GPU-memory game patch. */
     {0x04500000u, "4.50", 0, 0, 4, 12, 0},
+    /* Base PS5, 10.01 (issue #64 / PR #103): one valid fwprobe run saw the second allocator GOT slot resolved at
+     * arm to 0x80028d670, then empty later. Leave the fallback at 0: a lazy slot is handled by the SetFlip hook.
+     * The probe saw the fallback upscaler after about 3.5 s. No full frame-generation session has been reported;
+     * base-console builds need SF_POOL_BYTES=0. The payload applies the GPU-memory and PSSR-off patches itself. */
+    {0x10010000u, "10.01", 0, 0, 4, 12, 0},
 };
 static const struct fw_profile FW_GENERIC = {0, "unknown", 0, 0, 4, 12, 0};
 
