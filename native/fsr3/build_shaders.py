@@ -8,14 +8,14 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import struct
 import subprocess
+from driver_profile import ps5vk_profile, radv_profile, shader_gaps, ROOT
 
-ROOT = Path(__file__).resolve().parents[2]
 AMD = ROOT / "third_party" / "fsr3"
 FX = AMD / "Kits" / "FidelityFX"
+
 
 
 def string(words):
@@ -61,6 +61,10 @@ def main():
     parser.add_argument("--validator", default="spirv-val")
     parser.add_argument("--reflector", default="spirv-cross")
     parser.add_argument("--output", type=Path, default=Path(__file__).parent / "build")
+    parser.add_argument("--profile", choices=("ps5vk", "ps5-radv"), default="ps5vk")
+    parser.add_argument("--radv-source", type=Path, default=ROOT / "toolchain/PS5_Mesa")
+    parser.add_argument("--require-compatible", action="store_true",
+                        help="Fail if any shader exceeds the chosen driver's advertised profile")
     args = parser.parse_args()
     for tool in (args.dxc, args.validator, args.reflector):
         if not shutil.which(tool):
@@ -75,35 +79,16 @@ def main():
     report_path.unlink(missing_ok=True)
     gpu = FX / "framegeneration/fsr3/include/gpu"
     source = FX / "framegeneration/fsr3/internal/shaders"
-    driver_source = (ROOT / "driver/ps5vk_physical_device.c").read_text()
-    def driver_limit(name):
-        match = re.search(rf"\.{name}\s*=\s*(\d+)", driver_source)
-        if not match:
-            raise SystemExit(f"Cannot find driver limit {name}")
-        return int(match.group(1))
-
-    storage_limit = driver_limit("maxPerStageDescriptorStorageImages")
-    workgroup_limit = driver_limit("maxComputeWorkGroupInvocations")
-    size_match = re.search(r"\.maxComputeWorkGroupSize\s*=\s*\{(\d+),\s*(\d+),\s*(\d+)\}", driver_source)
-    if not size_match:
-        raise SystemExit("Cannot find driver maxComputeWorkGroupSize")
-    workgroup_size_limit = tuple(map(int, size_match.groups()))
-    subgroup_basic_only = bool(re.search(r"\.subgroupSupportedOperations\s*=\s*VK_SUBGROUP_FEATURE_BASIC_BIT", driver_source))
-    feature_section = driver_source.split("static const struct vk_features ps5vk_features = {", 1)[1].split("};", 1)[0]
-    storage_features = {
-        49: "shaderStorageImageExtendedFormats",
-        55: "shaderStorageImageReadWithoutFormat",
-        56: "shaderStorageImageWriteWithoutFormat",
-    }
+    try:
+        profile = ps5vk_profile() if args.profile == "ps5vk" else radv_profile(args.radv_source)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     passes = sorted(source.glob("ffx_*pass*.hlsl"))
     if len(passes) != 18:
         raise SystemExit(f"Expected 18 AMD compute passes, found {len(passes)}")
     report = {"amd_commit": manifest["commit"], "effect": manifest["effect"],
               "target": "vulkan1.1", "precision": "fp32",
-              "driver_advertised_storage_image_limit": storage_limit,
-              "driver_advertised_workgroup_invocations_limit": workgroup_limit,
-              "driver_advertised_workgroup_size_limit": workgroup_size_limit,
-              "driver_advertises_only_basic_subgroups": subgroup_basic_only, "passes": {}}
+              "driver_profile": profile, "passes": {}}
     for shader in passes:
         name = shader.stem
         spv = args.output / f"{name}.spv"
@@ -125,31 +110,14 @@ def main():
             kind: len(reflection.get(kind, []))
             for kind in ("separate_images", "images", "ssbos", "ubos", "separate_samplers")
         }
-        gaps = []
-        if details["descriptor_counts"]["images"] > storage_limit:
-            gaps.append(f"{details['descriptor_counts']['images']} storage images exceed driver limit {storage_limit}")
-        if details["local_size"] is None:
-            gaps.append("shader has no reflected LocalSize")
-        else:
-            invocations = 1
-            for axis in details["local_size"]:
-                invocations *= axis
-            if invocations > workgroup_limit:
-                gaps.append(f"{invocations} workgroup invocations exceed driver limit {workgroup_limit}")
-            for axis, (size, limit) in enumerate(zip(details["local_size"], workgroup_size_limit)):
-                if size > limit:
-                    gaps.append(f"workgroup axis {axis} size {size} exceeds driver limit {limit}")
-        for capability, feature in storage_features.items():
-            if capability in details["capabilities"] and not re.search(rf"\.{feature}\s*=\s*true", feature_section):
-                gaps.append(f"{feature} is not advertised by the driver")
-        if subgroup_basic_only and any(cap in details["capabilities"] for cap in (61, 63)):
-            gaps.append("shader subgroup operations exceed driver-advertised BASIC capability")
-        details["driver_gaps"] = gaps
+        details["driver_gaps"] = shader_gaps(details, profile)
         report["passes"][name] = details
         print(f"Validated {name}: {spv.stat().st_size} bytes", flush=True)
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     blocked = sum(bool(p["driver_gaps"]) for p in report["passes"].values())
-    print(f"Validated {len(passes)} AMD passes; {blocked} have current PS5 Vulkan driver gaps: {report_path}")
+    print(f"Validated {len(passes)} AMD passes; {blocked} exceed the {profile['name']} advertised profile: {report_path}")
+    if args.require_compatible and blocked:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
