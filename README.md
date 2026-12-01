@@ -58,6 +58,7 @@ fit and the game's own large GPU block no longer does, so the game stops at star
 | Firmware | Status |
 |---|---|
 | 4.50 (base PS5) | runs (one console, 229 s, 29.9 real + 59.4 generated fps at 119.88 Hz). Short session and visual quality unconfirmed, so `tested = 0`. Needs the base PS5 memory patch and `SF_POOL_BYTES=0`; see `docs/base-ps5-4.50/`. |
+| 10.01 (base PS5) | firmware probe only ([PR #103](https://github.com/Swordpdf/ps5-mvfg/pull/103)); no full frame-generation session yet. Build with `SF_POOL_BYTES=0`. The payload applies the base PS5 memory and PSSR-off patches automatically. Game version 01.002.002 was exercised on a different firmware in [PR #7](https://github.com/Swordpdf/ps5-mvfg/pull/7); the 10.01 + 01.002.002 combination still needs a console test. |
 | 13.00 | tested (the original values) |
 | 11.60 | runs (one PS5 Pro, 40 → 120), with "PSSR off" on backports that keep PSSR; flicker and FPS drops not solved yet, so `tested = 0` |
 | 11.40 (base PS5) | tested (one base PS5, 40 → 120 at 2560x1440, HDR auto-detected: 28.9 real + 28.6 generated fps over 228 s). Needs the **"GPU memory -1 GiB (base PS5)"** patch and a build with `SF_POOL_BYTES=0`, see below |

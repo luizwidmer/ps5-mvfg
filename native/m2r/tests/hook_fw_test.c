@@ -218,6 +218,11 @@ int main(void) {
     CHECK(fw_profile_for(0x13000012u) == &FW_PROFILES[0], "13.00 with a low-word revision");
     CHECK(fw_profile_for(0x11600000u) == &FW_PROFILES[1], "11.60 row");
     CHECK(fw_profile_for(0x11600005u) == &FW_PROFILES[1], "11.60 with a low-word revision");
+    CHECK(fw_profile_for(0x10010000u) != &FW_GENERIC && fw_profile_for(0x10010000u) != 0,
+          "10.01 has a firmware row");
+    CHECK(fw_profile_for(0x10010005u) == fw_profile_for(0x10010000u), "10.01 with a low-word revision");
+    CHECK(fw_profile_for(0x10010000u)->tested == 0 && fw_profile_for(0x10010000u)->alloc2_fallback == 0,
+          "10.01 stays untested and has no allocator fallback");
     CHECK(fw_profile_for(0x12000000u) == &FW_GENERIC, "12.00 (no row) runs with the generic recipe");
     CHECK(fw_profile_for(0x11200005u) == &FW_GENERIC, "11.20 (no row, low-word revision) runs with the generic recipe");
     CHECK(fw_profile_for(0) == 0, "0 (version unreadable) must be refused");
