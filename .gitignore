@@ -58,6 +58,7 @@ __pycache__/
 /toolchain/PS5_Vulkan/
 /toolchain/PS5_PayloadSDK/
 /toolchain/radv/
+/toolchain/gta-vi-patches/
 /native/fsr3/build/
 /dist/
 .DS_Store
