@@ -18,9 +18,22 @@ For the PS5 RADV path used by PS5SX2 since 2.60, obtain its pinned Mesa source a
 git clone --filter=blob:none --depth 1 --sparse https://github.com/mihawk-99/PS5_Mesa.git toolchain/PS5_Mesa
 git -C toolchain/PS5_Mesa sparse-checkout set src/amd/vulkan
 python3 native/fsr3/build_shaders.py --profile ps5-radv --require-compatible
+python3 native/fsr3/embed_shaders.py
 ```
 
 `driver_profile.py` refuses any PS5_Mesa revision other than `75238ae4db3249803df3deeba47340f6de27962e`, the revision pinned by PS5SX2's RADV build. It reads the actual RADV physical-device source and its constants rather than assuming limits. On that revision, all 18 passes validate with **zero advertised shader-profile gaps**. This is a source-profile check; it does not create pipelines, link RADV into this module, or prove GPU execution.
+
+`embed_shaders.py` emits the ignored `native/fsr3/build/fsr3_spv.h` from the validated binaries and reflected Vulkan descriptor bindings. `pipelines.cpp` uses that header to create descriptor layouts, pipeline layouts, and all 18 compute pipelines. A host Vulkan smoke test can run on Mesa's llvmpipe:
+
+```sh
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative/fsr3/build -Inative/fsr3 \
+    native/fsr3/pipelines.cpp native/fsr3/host_pipeline_test.cpp -lvulkan -o native/fsr3/build/host_pipeline_test
+native/fsr3/build/host_pipeline_test
+```
+
+The test created all 18 pipelines on llvmpipe. The same `pipelines.cpp` compiled with the PS5 payload SDK's `prospero-clang++` using `-Wall -Wextra -Werror`. These checks do not dispatch frames or test PS5 RADV pipeline creation.
+
+The same pinned RADV source and PS5SX2 patch were built locally with `ps5/radv/build-radv.sh` and PS5_Vulkan's pinned SDK setup. The ignored local artifact is `toolchain/radv/lib/libvulkan_radeon.ps5.a`; its SHA-256 is `1b11c1758adbec63c524c7bdce22a1c30adff00490554dcc40ae019aca2dc545`. `toolchain/radv/PROVENANCE.txt` records the Mesa, SDK, and patch revisions. The build used PS5SX2 commit `6ca7271e90ae0b7907d602fdd2543ba1796edfb6`, PS5_Vulkan commit `7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc`, and PS5_Mesa commit `75238ae4db3249803df3deeba47340f6de27962e`. This is an archive build, not an injected FSR module.
 
 ## Runtime work before a console payload
 

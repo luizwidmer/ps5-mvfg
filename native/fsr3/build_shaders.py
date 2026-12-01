@@ -77,6 +77,7 @@ def main():
     # Delete the old success marker first: a failed rebuild must never look successful.
     report_path = args.output / "shaders.json"
     report_path.unlink(missing_ok=True)
+    (args.output / "fsr3_spv.h").unlink(missing_ok=True)
     gpu = FX / "framegeneration/fsr3/include/gpu"
     source = FX / "framegeneration/fsr3/internal/shaders"
     try:
@@ -110,6 +111,30 @@ def main():
             kind: len(reflection.get(kind, []))
             for kind in ("separate_images", "images", "ssbos", "ubos", "separate_samplers")
         }
+        descriptor_types = {
+            "separate_images": "VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE",
+            "images": "VK_DESCRIPTOR_TYPE_STORAGE_IMAGE",
+            "ssbos": "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER",
+            "ubos": "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER",
+            "separate_samplers": "VK_DESCRIPTOR_TYPE_SAMPLER",
+        }
+        descriptors = []
+        for kind, vk_type in descriptor_types.items():
+            for entry in reflection.get(kind, []):
+                descriptor = {"set": entry["set"], "binding": entry["binding"],
+                              "name": entry["name"], "type": vk_type}
+                for field in ("format", "block_size"):
+                    if field in entry:
+                        descriptor[field] = entry[field]
+                descriptors.append(descriptor)
+        descriptors.sort(key=lambda d: (d["set"], d["binding"]))
+        if len({(d["set"], d["binding"]) for d in descriptors}) != len(descriptors):
+            raise SystemExit(f"Descriptor binding collision in {name}")
+        if {(d["set"], d["binding"]) for d in descriptors} != {
+            (r["set"], r["binding"]) for r in details["resources"]
+        }:
+            raise SystemExit(f"SPIR-V and SPIRV-Cross disagree on descriptors in {name}")
+        details["descriptors"] = descriptors
         details["driver_gaps"] = shader_gaps(details, profile)
         report["passes"][name] = details
         print(f"Validated {name}: {spv.stat().st_size} bytes", flush=True)
