@@ -1,6 +1,6 @@
 # FSR 3.1.6 frame generation port
 
-This branch starts a port of AMD's FSR 3.1.6 frame interpolation to the PS5 Pro. It is a source and shader build milestone; it does **not** produce a console payload yet.
+This directory starts a port of AMD's FSR 3.1.6 frame interpolation to the PS5 Pro. It is a source and shader build milestone; it does **not** produce a console payload yet.
 
 `import_amd.py` imports unmodified, MIT-licensed shader sources from AMD FidelityFX SDK v2.4.0 at commit `7539ae8b6568ad29ed78a753404351daf3b5cca7`. `third_party/fsr3/source.json` records the upstream URL, commit, and SHA-256 for every imported file. The FSR 4 ML frame generator uses signed effect DLLs and supported Radeon drivers, so this port uses the latest open FSR 3 generation that can be adapted to the PS5's Vulkan driver.
 
@@ -39,4 +39,4 @@ The same pinned RADV source and PS5SX2 patch were built locally with `ps5/radv/b
 
 The module still links ps5vk. That driver advertises `maxPerStageDescriptorStorageImages = 4`; AMD's two inpainting pyramid passes each bind 12 storage images, and the luminance pyramid uses 7. Six passes use 256 threads per workgroup while ps5vk advertises a limit of 128 invocations (three also exceed its 128-thread X-axis limit). Some shaders require storage-image extended formats or read/write without a declared format, which ps5vk does not advertise. One optical-flow shader emits subgroup arithmetic while ps5vk advertises only `VK_SUBGROUP_FEATURE_BASIC_BIT`. The build manifest lists these gaps per pass. The RADV source profile clears these known shader limits without changing AMD's algorithms or inflating ps5vk's claims. The module must next link PS5 RADV, allocate AMD's intermediate images, bind the game color, depth and motion vectors, dispatch the passes in AMD's order, and present generated frames through this project's existing frame pacing path. A successful source-profile check does not prove those shaders can execute on a console.
 
-The target console is a PS5 Pro on firmware 10.01 running game version 01.002.002. Neither the original v0.5 payload nor this branch has yet loaded frame generation on that exact setup; the previous loader log stopped before the game launched because `Lossless.dll` was absent.
+The target console is a PS5 Pro on firmware 10.01 running game version 01.002.002. Neither the original v0.5 payload nor this FSR port has yet loaded frame generation on that exact setup; the previous loader log stopped before the game launched because `Lossless.dll` was absent.
