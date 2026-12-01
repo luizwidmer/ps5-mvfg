@@ -52,6 +52,8 @@ __pycache__/
 /toolchain/bin/
 /toolchain/module-build.log
 /toolchain/PS5SX2/
+/toolchain/FidelityFX-SDK/
+/native/fsr3/build/
 /dist/
 .DS_Store
 
