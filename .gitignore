@@ -53,6 +53,12 @@ __pycache__/
 /toolchain/bin/
 /toolchain/module-build.log
 /toolchain/PS5SX2/
+/toolchain/FidelityFX-SDK/
+/toolchain/PS5_Mesa/
+/toolchain/PS5_Vulkan/
+/toolchain/PS5_PayloadSDK/
+/toolchain/radv/
+/native/fsr3/build/
 /dist/
 .DS_Store
 
