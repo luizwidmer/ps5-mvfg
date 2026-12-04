@@ -10,10 +10,11 @@
  *      payload sees the flag and waits for the launch with no time limit (m2inj), hooks it, and loads the module once
  *      the game is in the world;
  *   3. while the game runs: when the payload reports the module loaded, GUARD is created; when the module's run log
- *      (/data/ps5-lsfg-run.txt, rewritten by both the 120 and the 30 -> 60 module) shows HEALTHY_GEN generated
+ *      (/data/ps5-framegen-logs/ps5-lsfg-run.txt, rewritten by both the 120 and the 30 -> 60 module) shows HEALTHY_GEN generated
  *      frames, GUARD is removed again;
  *   4. when the game closes, the next cycle starts.
  * One launcher at a time (AUTO_LOCK); one armed payload at a time (the payload's own lock, ps5fg.c ARMED_LOCK). */
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -37,14 +38,16 @@
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
-#define LOG_PATH "/data/ps5-fg-auto.txt"
+#define LOG_PATH "/data/ps5-framegen-logs/ps5-fg-auto.txt"
 #define AUTO_LOCK "/data/ps5-fg-auto.pid"
 #define AUTOARM_FLAG "/data/ps5-fg-autoarm"   /* read and removed by the payload (ps5fg.c) */
-#define LOADER_LOG "/data/ps5-fg-loader.txt"  /* the payload's report */
-#define RUN_LOG "/data/ps5-lsfg-run.txt"      /* the module's counters: "flips=N gen=N ..." on the first line */
+#define LOADER_LOG "/data/ps5-framegen-logs/ps5-fg-loader.txt"  /* the payload's report */
+#define LOADER_PREV "/data/ps5-framegen-logs/ps5-fg-loader-prev.txt" /* the last session's report, kept when the launcher arms again */
+#define RUN_LOG "/data/ps5-framegen-logs/ps5-lsfg-run.txt"      /* the module's counters: "flips=N gen=N ..." on the first line */
 #define GUARD "/data/ps5-fg-guard"            /* frame generation loaded, not yet seen running properly */
 #define AUTO_STOP "/data/ps5-fg-auto-stop"     /* a newer launcher asks this one to exit */
 #define ARMED_LOCK "/data/ps5-fg-armed.pid"   /* the payload that waits for the launch (ps5fg.c) */
+#define NOAUTO "/data/ps5-fg-noauto"         /* the menu's Auto-launch OFF: launches run without frame generation */
 #define HEALTHY_GEN 300                       /* generated frames that count as "running properly" (5-10 s) */
 
 /* the payload, embedded at build time (build.sh copies it to a path without spaces) */
@@ -161,6 +164,13 @@ static int file_has(const char *path, const char *needle) {
     static char buf[65536];
     return read_text(path, buf, sizeof(buf)) && strstr(buf, needle) != NULL;
 }
+/* real frames the module handled so far ("flips=N" starts the run log's first line); -1 = not there yet */
+static long run_flips(void) {
+    char buf[1024];
+    if (!read_text(RUN_LOG, buf, sizeof(buf)) || strncmp(buf, "flips=", 6) != 0)
+        return -1;
+    return strtol(buf + 6, NULL, 10);
+}
 /* generated frames so far, from the module's run log ("... gen=N ..." on its first line); -1 = not there yet */
 static long run_generated(void) {
     char buf[1024];
@@ -229,8 +239,16 @@ static void take_auto_lock(void) {
                 logf_("the old launcher (pid %d, an older build's lock) did not exit; not forced\n", (int)p);
         }
         logf_("replaced the running launcher (pid %d)\n", (int)p);
-        /* a payload the old launcher armed carries the old build: with the game closed it is only waiting - end it, so
-         * this launcher arms its own (with the game running it may be loading: leave it). Only a verified lock. */
+    }
+    /* any other launcher by name: one whose lock was overwritten or could not be verified */
+    if (kill_named(AUTO_PROC_NAME) > 0) {
+        usleep(300000);
+        logf_("ended an older launcher found by name\n");
+    }
+    {
+        /* a payload an older launcher armed carries the old build: with the game closed it is only waiting - end it,
+         * so this launcher arms its own (with the game running it may be loading: leave it). By a verified lock, or
+         * by name. */
         int armed_verified = 0;
         const pid_t armed = lock_owner(ARMED_LOCK, &armed_verified);
         if (armed > 0 && armed_verified && find_game() <= 0) {
@@ -239,6 +257,13 @@ static void take_auto_lock(void) {
             (void)unlink(ARMED_LOCK);
             (void)unlink(AUTOARM_FLAG);
             logf_("stopped the payload the old launcher had armed (pid %d)\n", (int)armed);
+        }
+        /* an armed payload found by name, with the game closed: it carries an older build */
+        if (find_game() <= 0 && kill_named(ONE_PROC_NAME) > 0) {
+            usleep(300000);
+            (void)unlink(ARMED_LOCK);
+            (void)unlink(AUTOARM_FLAG);
+            logf_("stopped an armed payload found by name\n");
         }
     }
     (void)unlink(AUTO_STOP);
@@ -277,10 +302,17 @@ static void *sensors_thread(void *arg) {
 }
 
 int main(void) {
+    (void)mkdir("/data/ps5-framegen-logs", 0777); /* every log goes here */
+    proc_set_name(AUTO_PROC_NAME); /* listed (and endable) in a payload manager; how a newer launcher finds this one */
     signal(SIGPIPE, SIG_IGN); /* the sender of this payload may disconnect at any time */
     raise_rights();
     (void)unlink(LOG_PATH);
     take_auto_lock();
+    /* Auto-launch OFF lasts until the launcher is started again (sent, or the console's autoload): with frame generation
+     * off the menu that switches it back is not reachable, so a new start is the way back */
+    const int was_off = rmdir(NOAUTO) == 0 || unlink(NOAUTO) == 0; /* the menu writes a folder; a file works too */
+    if (was_off)
+        logf_("Auto-launch was OFF (the menu): on again with this start\n");
     {
         pthread_t th;
         if (pthread_create(&th, NULL, sensors_thread, NULL) == 0) /* the stats overlay's readings */
@@ -290,7 +322,9 @@ int main(void) {
     printf("ps5-fg-auto: resident. Launch the game whenever you like; frame generation comes on by itself.\n"
            "Log: %s\n", LOG_PATH);
     fflush(stdout);
-    notify("Frame generation: automatic mode on.\nLaunch the game whenever you like.");
+    notify(was_off ? "Frame generation: automatic mode on (Auto-launch was OFF - on again).\nLaunch the game whenever "
+                     "you like."
+                   : "Frame generation: automatic mode on.\nLaunch the game whenever you like.");
     for (unsigned cycle = 1;; cycle++) {
         if (find_game() > 0) {
             logf_("cycle %u: the game is running - waiting for it to close (frame generation arms with the game closed)\n",
@@ -298,6 +332,17 @@ int main(void) {
             while (find_game() > 0)
                 nap(2);
             nap(2);
+        }
+        if (exists(NOAUTO)) {
+            logf_("cycle %u: Auto-launch is OFF (the menu) - this launch runs without frame generation; start the "
+                  "launcher again to turn it back on\n", cycle);
+            pid_t pid = 0;
+            while ((pid = find_game()) <= 0)
+                nap(2);
+            notify("Frame generation: Auto-launch is OFF (menu).\nSend the auto-launcher again to turn it back on.");
+            while (find_game() == pid)
+                nap(2);
+            continue;
         }
         if (exists(GUARD)) {
             (void)unlink(GUARD);
@@ -317,7 +362,10 @@ int main(void) {
         if (armed > 0 && armed != getpid()) {
             logf_("cycle %u: a payload is already armed (pid %d) - waiting for the game launch\n", cycle, (int)armed);
         } else {
-            (void)unlink(LOADER_LOG); /* the payload writes a new report; never read the last session's */
+            /* the payload writes a new report; never read the last session's - but keep it: a game that crashed before
+             * frame generation loaded has only those lines (where our code went, what was refused) */
+            if (rename(LOADER_LOG, LOADER_PREV) == 0)
+                logf_("cycle %u: the last session's loader report is kept as %s\n", cycle, LOADER_PREV);
             touch(AUTOARM_FLAG);
             const int rc = send_payload();
             if (rc != 0) {
@@ -342,12 +390,12 @@ int main(void) {
             if (!reported && file_has(LOADER_LOG, "ps5-fg: done")) {
                 reported = 1;
                 logf_("cycle %u: the payload stopped before the launch - see %s\n", cycle, LOADER_LOG);
-                notify("Frame generation could not arm.\nSee /data/ps5-fg-loader.txt.");
+                notify("Frame generation could not arm.\nSee /data/ps5-framegen-logs/ps5-fg-loader.txt.");
             }
             nap(1);
         }
         logf_("cycle %u: the game started (pid %d)\n", cycle, (int)pid);
-        int loaded = 0, healthy = 0;
+        int loaded = 0, healthy = 0, off = 0;
         while (find_game() == pid) {
             if (!loaded && file_has(LOADER_LOG, "module loader returned 0")) {
                 loaded = 1;
@@ -355,17 +403,24 @@ int main(void) {
                 logf_("cycle %u: frame generation loaded\n", cycle);
             }
             if (loaded && !healthy) {
-                const long g = run_generated();
-                if (g >= HEALTHY_GEN) {
+                /* generation switched off in the menu (gens0): no generated frames is expected, so judge the session
+                 * by real frames - the module still counts them, and a bring-up crash still leaves the guard */
+                const int gen_off = exists("/data/ps5-fg-gens0");
+                const long n = gen_off ? run_flips() : run_generated();
+                if (n >= HEALTHY_GEN) {
                     healthy = 1;
+                    off = gen_off;
                     (void)unlink(GUARD);
-                    logf_("cycle %u: frame generation running (%ld generated frames)\n", cycle, g);
+                    logf_("cycle %u: frame generation running (%ld %s)\n", cycle, n,
+                          gen_off ? "real frames, generation switched off" : "generated frames");
                 }
             }
             nap(2);
         }
         logf_("cycle %u: the game closed (frame generation %s)\n", cycle,
-              healthy ? "ran" : loaded ? "loaded but never ran properly - the next launch runs without it" : "not loaded");
+              healthy ? (off ? "ran, generation switched off" : "ran")
+              : loaded ? "loaded but never ran properly - the next launch runs without it"
+                       : "not loaded - its loader report stays as " LOADER_PREV " after the next arming");
         nap(2);
     }
     return 0;

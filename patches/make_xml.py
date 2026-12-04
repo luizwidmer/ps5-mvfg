@@ -21,6 +21,108 @@ def flip(rate):  # sceVideoOutSetFlipRate(handle, interval-1) -> (handle, rate) 
 # the PSSR availability check's PLT stub -> "xor eax,eax; ret": what the 13.00 backport writes (found from its
 # fingerprint with native/tools/fp_solve.c). The game then uses the fallback upscaler the frame generation reads.
 pssr_off = [(0x09367550, "ff250a", "31c0c3")]
+# PSSR's internal picture as a fixed fraction of the output: the function at eboot 0x62e6b90 picks PSSR's render size
+# (4K output, quality mode 3: 2240x1260; else output x a table's factor). "mov eax, 0.35f; vmovd xmm0, eax; jmp" in
+# place of the 4K special case -> 1344x756 at 4K (from the "Native 60 / PSSR %" presets by NBT, Criminal, HSgod, ZiZc3,
+# EizoVoid, leomars32012-cyber; _exports/pssr-scale-notes.md)
+pssr_35 = [(0x066e6bc5, "4181f870080000751a81f9", "b83333b33ec5f96ec0eb37")]
+# PSSR at a reduced input size (bsk, 2026-12-03, PS5 Pro 11.60). The game's PSSR upscaler makes its own sub-pixel
+# jitter (Halton 2,3; vtable slot 10, eboot 0x62e69d0) and wraps the frame counter after 32 frames in two places
+# ("and ecx,0x1f" at 0x62e6a16 where the sequence is computed, "and eax,0x1f" at 0x62e72fb where the counter is
+# stored). 32 phases suit the game's own 1.5x; at 35 % (2.86x) the usual 8 x ratio^2 asks for about 65. With 32, thin
+# bright detail (sky and sun behind foliage) breaks into flickering dots and blotches in the real frames. 128 phases:
+# both mask bytes 1f -> 7f. Read back on the console: 128 distinct offsets, period 128. Owner's eyes: 64 "way less",
+# 128 "even less", never wrapping (ff) worse again.
+pssr_jitter = [(0x066e6a18, "1f", "7f"),
+               (0x066e72fd, "1f", "7f")]
+# and its texture LOD bias: log2(render / output) - 1 with PSSR, -1.58 at the game's own size, -2.51 at 35 % - sharper
+# than anything the game ships, on exactly the alpha-tested foliage that sparkles. The "- 1" (an 8-byte vaddss with the
+# constant at 0x9c7b0ac) is removed in the set-up (0x62e6359) and in the per-frame apply (0x62e7b1e), which recomputes
+# it: -1.51 at 35 %, read back from the game's bias global (0xe392a48).
+pssr_lodbias = [(0x066e6359, "c5fa58054b4d9903", "0f1f840000000000"),
+                (0x066e7b1e, "c5fa580586359903", "0f1f840000000000")]
+# VI-Patch's "PS5 preset on PS5 Pro with PSSR" (Criminal, Raul): 22 places that read the game's "is this a Pro" byte
+# (eboot 0xe0e7650) read a zero instead - the game loads the base console's graphics configuration
+ps5_preset = [(0x01471014, "3866070d", "c05bc208"),
+              (0x02096653, "f90f450c", "81050008"),
+              (0x03909c44, "07dabd0a", "8fcf7806"),
+              (0x03ce6abd, "8f0b800a", "17013b06"),
+              (0x0420fb6b, "e07a2d0a", "6870e805"),
+              (0x04371ee0, "6c57170a", "f44cd205"),
+              (0x045c5882, "ca1df209", "5213ad05"),
+              (0x048a46e3, "692fc409", "f1247f05"),
+              (0x0499bcad, "9fb9b409", "27af6f05"),
+              (0x0499d560, "eca0b409", "74966f05"),
+              (0x067ef6b0, "9b7fcf07", "23758a03"),
+              (0x07356c17, "340a1907", "bcffd302"),
+              (0x08828de8, "63e8cb05", "ebdd8601"),
+              (0x08828e05, "46e8cb05", "cedd8601"),
+              (0x08828ec5, "86e7cb05", "0edd8601"),
+              (0x08828ee2, "69e7cb05", "f1dc8601"),
+              (0x0882a875, "d6cdcb05", "5ec38601"),
+              (0x0882a892, "b9cdcb05", "41c38601"),
+              (0x0882a956, "f5cccb05", "7dc28601"),
+              (0x0882a973, "d8cccb05", "60c28601"),
+              (0x0891ca7b, "d0abbc05", "58a17701"),
+              (0x08f6eab8, "948b5705", "1c811201")]
+# VI-Patch's "PS5 preset with TAA" (Criminal, Raul): the 22 places above and 22 more - every read of the "is this a
+# Pro" byte reads a zero, so a Pro runs the base console's configuration with the game's own TAA in place of PSSR.
+# For a Pro with PSSR switched off (never together with the PSSR preset: same 22 places). 2026-12-03, bsk: PSSR on a
+# Pro flashes where bright sky shows through foliage, TAA does not (PS5 Pro, 11.60).
+ps5_preset_taa = [(0x004f3447, "0442ff0d", "8c37ba09"),
+                  (0x004f348a, "c141ff0d", "4937ba09"),
+                  (0x004f6e24, "2708ff0d", "affdb909"),
+                  (0x004f6e73, "d807ff0d", "60fdb909"),
+                  (0x004f7014, "3706ff0d", "bffbb909"),
+                  (0x004f7055, "f605ff0d", "7efbb909"),
+                  (0x004fb9c9, "82bcfe0d", "0ab2b909"),
+                  (0x00756285, "c613d90d", "4e099409"),
+                  (0x01471014, "3866070d", "c05bc208"),
+                  (0x018960f2, "5915c50c", "e10a8008"),
+                  (0x018997a6, "a5dec40c", "2dd47f08"),
+                  (0x02096653, "f90f450c", "81050008"),
+                  (0x02d93532, "1941750b", "a1363007"),
+                  (0x02efc167, "e4b45e0b", "6caa1907"),
+                  (0x03909c44, "07dabd0a", "8fcf7806"),
+                  (0x03c5824a, "01f4880a", "89e94306"),
+                  (0x03c5829e, "adf3880a", "35e94306"),
+                  (0x03c583dc, "6ff2880a", "f7e74306"),
+                  (0x03ce6abd, "8f0b800a", "17013b06"),
+                  (0x0420fb6b, "e07a2d0a", "6870e805"),
+                  (0x04371ee0, "6c57170a", "f44cd205"),
+                  (0x045c5882, "ca1df209", "5213ad05"),
+                  (0x048a46e3, "692fc409", "f1247f05"),
+                  (0x0499bcad, "9fb9b409", "27af6f05"),
+                  (0x0499d560, "eca0b409", "74966f05"),
+                  (0x066e5ef5, "5617e007", "de0c9b03"),
+                  (0x066e5f8d, "be16e007", "460c9b03"),
+                  (0x066e676a, "e10ee007", "69049b03"),
+                  (0x066e6c98, "b309e007", "3bff9a03"),
+                  (0x067ef6b0, "9b7fcf07", "23758a03"),
+                  (0x0682b77c, "cfbecb07", "57b48603"),
+                  (0x068b09cc, "7f6cc307", "07627e03"),
+                  (0x068b1040, "0b66c307", "935b7e03"),
+                  (0x07356c17, "340a1907", "bcffd302"),
+                  (0x08828de8, "63e8cb05", "ebdd8601"),
+                  (0x08828e05, "46e8cb05", "cedd8601"),
+                  (0x08828ec5, "86e7cb05", "0edd8601"),
+                  (0x08828ee2, "69e7cb05", "f1dc8601"),
+                  (0x0882a875, "d6cdcb05", "5ec38601"),
+                  (0x0882a892, "b9cdcb05", "41c38601"),
+                  (0x0882a956, "f5cccb05", "7dc28601"),
+                  (0x0882a973, "d8cccb05", "60c28601"),
+                  (0x0891ca7b, "d0abbc05", "58a17701"),
+                  (0x08f6eab8, "948b5705", "1c811201")]
+# THE L3+R3 EFFECT'S IMAGE LIFETIMES (2026-12-04, bsk; found with Swordpdf's handoff on the effect, confirmed live on the
+# Pro 11.60). The effect's images are transient: each create in 0x386a0e0 gets "mov edi, first | last << 16" (passes),
+# and the allocator (0x8530c20) lends a resource's 64 KiB pages to later resources after its last pass. When the render
+# is smaller than the output, the descriptor fix (m3b3/upscale_live.inc, ul_fx_check) makes the effect's tonemap, blur
+# and composite (about passes 0xa5-0xa7) read the render-size colour (last pass 0x92) and mask (0xaa) - after their
+# pages may belong to another image: red / green 8x8 blocks at 1152..1280 and 1536 wide, clean at other sizes only by
+# the packing. Both get the output-size pair's last pass, 0xac: with this, 1152x648 .. 1280x720 are clean. Costs pool
+# space while they live - only for a render below the output (the payload applies it in the Pro's TAA mode).
+fx_lifetime = [(0x03c6a184, "bf83009200", "bf8300ac00"),
+               (0x03c6a1e0, "bf8300aa00", "bf8300ac00")]
 # base PS5: the game reserves its GPU memory as ONE 6236 MiB (0x185c00000) direct-memory block, and the size is an
 # imm64 at exactly 10 places, all comparing it with one "used" counter (going over budget only raises a soft per-frame
 # flag). A base PS5 has ~76 MiB left after it - too little for the frame generation's 4 display buffers and memory -
@@ -48,6 +150,20 @@ skip_intro = [(0x04877f43, "cccccccccccccccccc", "c7470801000000eb0f"),
 # the hang / CE-108255-1 when the game is closed from the PS menu after a save was loaded: one flag byte.
 # Eizovoid's patch (the PS Patch System XML), byte as published.
 close_fix = [(0x069743b2, "20", "01")]
+# dynamic weather: the calendar forecast lookup (CWeatherForecast::GetForecastForDate) becomes "xor eax,eax; ret", so the
+# weather follows the game's regional random cycle (rain, clouds, storms) instead of staying sunny. HSgod's weather_fix
+# (ps5-fpsunlocker-gta6, GPL-3.0; RVA 0x53bb0f0 + the 0x400000 base); site and bytes as published, no code copied.
+# The cycle itself (HSgod's 181-cycle fix, dcf9e1f; RVAs 0x14e7421 / 0x14e749f): the stock pick is "step % count" in the
+# region's list, and that list holds only the sunny cycles. Patched, the pick is "(step * 67) % 181" straight into the
+# master table of all 181 cycles (181 is prime: stepping by 67 visits every one), and the previous cycle the game blends
+# from is "pick + 114" = "pick - 67" - wrapped by the game's own div by r9d (now 181) right after it, so always in range.
+# The store of the list position into the caller's struct (+8) is dropped: it keeps the region index stored there a few
+# instructions before, a small valid index rather than a pick that would overrun a 4..20-entry list. Original bytes
+# read from the running game (base PS5, 01.002.001) and disassembled before adding.
+weather_fix = [(0x057bb0f0, "554157", "31c0c3"),
+               (0x018e7421, "488b74d608488d3cbf31d2440fb74cfe1041f7f1418957084c8b44fe08488b3d63fc2a0c418b0490488d34808d42ff",
+                            "6bc043660f1f44000031d241b9b500000041f7f10f1f40000f1f440000488b3d63fc2a0c89d06690488d34808d4272"),
+               (0x018e749f, "418b0c90", "89d16690")]
 variants = [
   ("60 FPS", "Criminal's original. Requires 120 HZ screen and 120 HZ forced on in settings menu of PS Patch System.", "Criminal", fps),
   ("Full refresh (60 Hz: 60 cap, 120 Hz: uncapped)", "Untested. Flip rate 0 instead of 1: caps at the screen refresh. 60 Hz screen = 60 without forcing 120 Hz; 120 HZ forced = no cap below 120, use with VRR (Apply to Unsupported Games). Enable only one the game patch.", "Criminal + flip-rate edit", fps + flip(0)),
@@ -56,8 +172,15 @@ variants = [
   ("Built-in FPS counter", "The game's own FPS / CPU / GPU counter at the bottom of the screen, with its FPS and CPU fields fixed. Uses 36 bytes at 0x09369480 in the code's free tail: check other patches you combine it with do not use that range.", "ps5-mvfg", fps_counter),
   ("Motion blur off (cleaner generated frames)", "Turns the game's motion blur off at both places it is read: the blur smears what frame generation interpolates (fewer smeared edges around the player and cars). Sites from leomars32012-cyber's FPS unlocker, as used by LPZ Framegen (Lilpez). Can be combined with the other patches.", "leomars32012-cyber / LPZ Framegen", motion_blur_off),
   ("Locked 40 FPS (120 Hz)", "Untested. Flip rate 2 with 120 HZ forced: every 3rd vblank = even 40 fps. Enable only one the game patch.", "Criminal + flip-rate edit", fps + flip(2)),
+  ("PSSR scale 35 % (1344x756 at 4K)", "PS5 Pro with PSSR: PSSR renders 1344x756 and upscales to 4K. Needs a frame generation build made for that size.", "NBT, Criminal, HSgod, ZiZc3, EizoVoid, leomars32012-cyber", pssr_35),
+  ("PSSR jitter 128 phases (for PSSR 35 %)", "PS5 Pro with PSSR at 35 %: the upscaler's sub-pixel jitter repeats after 128 frames instead of 32, as the larger upscale needs. Fewer flickering dots where bright sky shows through foliage.", "bsk193", pssr_jitter),
+  ("PSSR texture bias for 35 %", "PS5 Pro with PSSR at 35 %: the texture LOD bias loses its extra -1 (-1.51 instead of -2.51), about what the game uses at its own PSSR size. Less sparkle on foliage; distant textures slightly softer.", "bsk193", pssr_lodbias),
+  ("PS5 preset on PS5 Pro with PSSR", "The game uses the base PS5's graphics configuration on a Pro, PSSR kept: more frames a second.", "Criminal, Raul (VI-Patch)", ps5_preset),
+  ("PS5 preset on PS5 Pro with TAA", "PS5 Pro with PSSR off: the game uses the base PS5's graphics configuration and its own TAA upscaler. No flashing dots where bright sky shows through foliage; softer than PSSR.", "Criminal, Raul (VI-Patch)", ps5_preset_taa),
+  ("L3+R3 effect image lifetimes (render below output)", "Keeps the L3+R3 / aim / throw effect's render-size images alive until the effect's last read, so no other image reuses their memory first (red / green blocks at some render sizes). For a render below the output only.", "bsk", fx_lifetime),
   ("Skip intro logos", "Skips the logo movie at startup.", "ZiZc3", skip_intro),
   ("Close game fix", "Fixes the hang and the CE-108255-1 error when you close the game from the PS menu after loading a save.", "Eizovoid", close_fix),
+  ("Dynamic weather", "Experimental. Skips the calendar forecast and lets the weather cycle pick from all 181 of the game's cycles (rain, clouds, storms), not only the region's sunny list.", "HSgod", weather_fix),
 ]
 ok = True
 for name, note, author, lines in variants:
@@ -85,7 +208,10 @@ print("wrote", OUT)
 if len(sys.argv) > 3:
     ids = {"60 FPS": "fps-unlock", "Full refresh": "fps-full", "PSSR off": "pssr-off", "GPU memory": "gpumem",
            "Built-in FPS": "fpscounter", "Motion blur off": "noblur", "Locked 40": "fps-40",
-           "Skip intro": "skipintro", "Close game fix": "closefix"}
+           "Skip intro": "skipintro", "Close game fix": "closefix", "PSSR scale 35": "pssr-35",
+           "PSSR jitter 128": "pssr-jitter", "PSSR texture bias": "pssr-lodbias",
+           "PS5 preset on PS5 Pro with TAA": "ps5-preset-taa", "L3+R3 effect image": "fx-lifetime",
+           "PS5 preset": "ps5-preset", "Dynamic weather": "weather"}
     def pid_of(name):
         return next(v for k, v in ids.items() if name.startswith(k))
     def carr(h):

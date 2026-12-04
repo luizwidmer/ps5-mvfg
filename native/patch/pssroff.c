@@ -12,8 +12,9 @@
  *
  * Safety: it writes only these 3 bytes, only when all 16 bytes of the stub are exactly 01.002.001's original (any
  * other build or an already patched stub is left alone), with the game stopped for the write and read back after.
- * Log: /data/ps5-pssroff.txt. One instance: a second send says "already running" and exits.
+ * Log: /data/ps5-framegen-logs/ps5-pssroff.txt. One instance: a second send says "already running" and exits.
  */
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -36,7 +37,7 @@
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 #define VA_PSSR_STUB 0x8f67550u
-#define LOG_PATH "/data/ps5-pssroff.txt"
+#define LOG_PATH "/data/ps5-framegen-logs/ps5-pssroff.txt"
 #define LOCK_PORT 47992 /* VI-Patch uses 47991 */
 #define POLL_MS 5       /* the frame generation payload checks this stub ~250 ms after the game appears */
 static const uint8_t ORIG[16] = {0xff, 0x25, 0x0a, 0x33, 0x48, 0x01, 0x68, 0x06, 0x01, 0x00, 0x00, 0xe9, 0x80, 0xef, 0xff, 0xff};
@@ -183,8 +184,25 @@ static int patch_once(pid_t pid, uintptr_t base) {
     uint8_t cur[16];
     if (rd(pid, base + VA_PSSR_STUB, cur, 16) != 0)
         return 0;
-    if (!memcmp(cur, PATCH, 3) && !memcmp(cur + 3, ORIG + 3, 13))
+    if (!memcmp(cur, PATCH, 3) && !memcmp(cur + 3, ORIG + 3, 13)) {
+        /* already patched (a backport or the XML did it): a base-PS5 build still needs the GPU-memory
+         * patch, which the original early return skipped. Same stop/patch/resume window as below. */
+        if (want_gpumem()) {
+            const int stopped = kill(pid, SIGSTOP) == 0;
+            if (stopped)
+                for (int i = 0; i < 50 && proc_state(pid) != 1; i++)
+                    sleep_ms(2);
+            patch_gpumem(pid, base);
+            if (stopped)
+                for (int i = 0; i < 10; i++) {
+                    kill(pid, SIGCONT);
+                    sleep_ms(3);
+                    if (proc_state(pid) == 0)
+                        break;
+                }
+        }
         return 2;
+    }
     if (memcmp(cur, ORIG, 16) != 0) {
         out("stub at %#lx is not 01.002.001's original:", (unsigned long)(base + VA_PSSR_STUB));
         for (int i = 0; i < 16; i++)
@@ -210,6 +228,7 @@ static int patch_once(pid_t pid, uintptr_t base) {
 }
 
 int main(void) {
+    (void)mkdir("/data/ps5-framegen-logs", 0777); /* every log goes here */
     signal(SIGPIPE, SIG_IGN);
     struct sockaddr_in sa;
     const int lock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -257,7 +276,7 @@ int main(void) {
             notify("PSSR off: already in place");
         } else {
             out("pid %d: NOT patched (%s)\n", (int)pid, r < 0 ? "not 01.002.001, or the write failed" : "not reachable");
-            notify("PSSR off: NOT applied - see /data/ps5-pssroff.txt");
+            notify("PSSR off: NOT applied - see /data/ps5-framegen-logs/ps5-pssroff.txt");
         }
         done = pid;
     }

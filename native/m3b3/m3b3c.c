@@ -12,10 +12,11 @@
  *      "NID#LIBID#MODULEID", look up the module's soname (DT_NEEDED, ordered by module id), get its handle
  *      (kernel_dynlib_handle), resolve the NID (kernel_dynlib_resolve), and write the address into the GOT;
  *   6. mprotect each PT_LOAD segment per its flags (text RX, rodata R, data RW);
- *   7. call base + e_entry = module_start(s); it writes /data/ps5-mod-ran.txt through the resolved open/write/close.
+ *   7. call base + e_entry = module_start(s); it writes /data/ps5-framegen-logs/ps5-mod-ran.txt through the resolved open/write/close.
  *
  * Success = the marker file appears (module_start ran and its imports resolved) + the call returned.
  */
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -38,6 +39,7 @@
 #include "threadblob_blob.h"
 #include "alloc_shared.h"
 #include "reg_shared.h" /* the reghook's struct: read mod_region (the pre-allocated module region) */
+int64_t sceKernelGetDirectMemorySize(void); /* libkernel: base PS5 or Pro (the flip-hook pool) */
 
 /* the embedded ps5vk module (mod-native.elf) as a raw binary object (ld -r -b binary) */
 extern const unsigned char _binary_vk_bin_start[];
@@ -62,7 +64,7 @@ extern const unsigned char _binary_lossless_bin_end[];
 #define VA_REG_DATA 0xe7c6000u /* the reghook's reg_shared (m2r), for the pre-allocated module region */
 #define VA_EBOOT_END 0xe7c8000u
 #define THREAD_ENTRY_OFF 0x400u
-#define MARKER_PATH "/data/ps5-lsfg-ok.txt"
+#define MARKER_PATH "/data/ps5-framegen-logs/ps5-lsfg-ok.txt"
 #define RUN_ENTRY 1 /* 0 = dry run: load + relocate + resolve imports, but do NOT call module_start */
 /* M3e in-process load (default 1): build the fully-relocated image in the payload's OWN memory, write
  * it to a file, and let the in-game thread read() it into its region - instead of writing the region
@@ -321,6 +323,7 @@ static int decode_id(const char *s) {
 }
 
 int main(void) {
+    (void)mkdir("/data/ps5-framegen-logs", 0777); /* every log goes here */
     signal(SIGPIPE, SIG_IGN); /* a dropped 9021 client must not kill the loader mid-run */
     out("m3b2c: load a real SCE module (with imports) into the game and resolve its imports\n");
     raise_rights();
@@ -446,7 +449,17 @@ dyn_done:
         out("ABORT: SetFlip GOT mismatch\nm3b2c: done\n");
         return 1;
     }
+#ifdef M3B3C_CAVE
+    /* the one payload (v0.6, cave.inc): the threadblob's place in the text padding, chosen at the launch hook around
+     * other mods already there (its usual 0x8f6b000 when free) and checked again here: still all zero */
+    const uintptr_t cave = M3B3C_CAVE((int)pid, base), data = base + VA_DATA;
+    if (!cave) {
+        out("ABORT: no free place for the module loader in the game's code area (see the code area lines)\nm3b2c: done\n");
+        return 1;
+    }
+#else
     const uintptr_t cave = base + VA_CAVE, data = base + VA_DATA;
+#endif
     uint64_t cur = 0;
     rd(pid, got, &cur, 8);
     if (cur == cave || !cur || (cur >= base && cur < base + VA_EBOOT_END)) {
@@ -538,8 +551,31 @@ dyn_done:
      * for a 1.25 GiB pool next to the game (docs/base-ps5-11.40). */
 #ifndef M3B3C_SF_POOL_BYTES
 #define M3B3C_SF_POOL_BYTES 0x50000000ULL
+#define M3B3C_SF_POOL_AUTO 1 /* no size given at build time: none on a base PS5 (below) */
 #endif
     s.pool_bytes = M3B3C_SF_POOL_BYTES;
+#ifdef M3B3C_SF_POOL_AUTO
+    /* A base PS5 has no room for the pool next to the game (docs/base-ps5-11.40: every base session ran without it),
+     * so one build serves both: told apart by direct memory as one/patches.inc does for "GPU memory -1 GiB" (12438 MiB
+     * on base consoles, 13654 MiB on a Pro; the line at 12.75 GiB, a reading below 8 GiB is not trusted and keeps the
+     * pool). SF_POOL_BYTES at build time still sets it outright. */
+    {
+        const int64_t dms = sceKernelGetDirectMemorySize();
+        /* (review) by hand when the reading is wrong: /data/ps5-fg-nopool = a base PS5's (none), /data/ps5-fg-pool =
+         * a Pro's - a reading below 8 GiB is not trusted and keeps the pool, which a base PS5 has no room for */
+        struct stat pst;
+        const int force_off = stat("/data/ps5-fg-nopool", &pst) == 0, force_on = !force_off && stat("/data/ps5-fg-pool", &pst) == 0;
+        const int trusted = dms >= (INT64_C(8) << 30);
+        const int base = force_off || (!force_on && trusted && dms < (INT64_C(13056) << 20));
+        if (base)
+            s.pool_bytes = 0;
+        out("flip-hook pool: %s (direct memory %lld MiB%s)\n",
+            base ? "none - a base PS5, the driver maps its own memory" : "1.25 GiB (not a base PS5)",
+            (long long)(dms >> 20),
+            force_off ? ", /data/ps5-fg-nopool" : force_on ? ", /data/ps5-fg-pool"
+            : !trusted ? " - not a reading to trust: on a base PS5 /data/ps5-fg-nopool turns the pool off" : "");
+    }
+#endif
     /* the module writes its own marker; open/write/close fn pointers are not used by module_start */
     s.fn_open = 0;
     s.fn_write = 0;
@@ -850,6 +886,9 @@ dyn_done:
         if (s.image_loaded != 1) {
             out("ABORT: the thread did not fully read the image (status %lu: 2=short 3=open-failed 0=timeout)\n",
                 (unsigned long)s.image_loaded);
+            if (s.image_loaded == 3) /* v0.5 testers (base 13.60, 12.40): the plain reason, not just the code */
+                out("  -> the game could not open " IMAGE_PATH ": the game process cannot reach /data on this console. "
+                    "Start ShadowMount+ (or reinstall it from the payload manager), then launch the game again.\n");
             goto restore;
         }
         if (s.image_checksum != sum) {
@@ -907,7 +946,7 @@ dyn_done:
                 } else {
                     out("  marker NOT present -> module_start crashed before/during its open call\n");
                 }
-                fd = open("/data/ps5-lsfg-step.txt", O_RDONLY);
+                fd = open("/data/ps5-framegen-logs/ps5-lsfg-step.txt", O_RDONLY);
                 if (fd >= 0) {
                     char b[3] = {0, 0, 0};
                     const ssize_t n = read(fd, b, 2);
@@ -951,7 +990,7 @@ dyn_done:
         out("module_start returned %ld (expected 0).\n", (long)s.call_result);
     } else {
         g_verdict = 6;
-        out("module_start never returned within 6 min (hung or crashed - check /data/ps5-lsfg-dbg.txt).\n");
+        out("module_start never returned within 6 min (hung or crashed - check /data/ps5-framegen-logs/ps5-lsfg-dbg.txt).\n");
     }
 #else
     {

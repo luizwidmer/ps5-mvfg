@@ -41,17 +41,26 @@ static int rd(pid_t pid, uintptr_t addr, void *dst, size_t n) {
     memcpy(dst, (const void *)addr, n);
     return 0;
 }
+/* as ps5fg.c's wr(): at most 64 bytes a call (its read-back buffer) - v0.5 sent longer lines whole and they failed.
+ * g_fail_va (an offset into the image) makes the next write that covers it fail once: a write error mid-entry. */
+static uintptr_t g_fail_va;
 static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     (void)pid;
     const uintptr_t b = (uintptr_t)g_mem;
-    if (addr < b || addr + n > b + VA_EBOOT_END)
+    if (n > 64 || addr < b || addr + n > b + VA_EBOOT_END)
         return -1;
+    if (g_fail_va && addr <= b + g_fail_va && b + g_fail_va < addr + n) {
+        g_fail_va = 0;
+        return -1;
+    }
     memcpy((void *)addr, src, n);
     return 0;
 }
 
 #define UP_HOST_TEST 1
-static char g_dir[256], g_psp[300], g_ours[300], g_list[300], g_flag[300];
+static char g_dir[256], g_psp[300], g_ours[300], g_list[300], g_flag[300], g_allow[300], g_allow_res[300];
+#define UP_ALLOW_WEATHER g_allow
+#define UP_ALLOW_RES g_allow_res
 #define UP_PSP_XML g_psp
 #define UP_DIR g_ours
 #define UP_LIST g_list
@@ -127,7 +136,7 @@ static void test_repo_xml(const char *path) {
         }
         n++;
     }
-    CHECK(n == 9, "%d entries in the repo's XML (9 expected)", n);
+    CHECK(n == 16, "%d entries in the repo's XML (16 expected: with pssr-35, its jitter and texture bias, both ps5-presets, fx-lifetime and weather)", n);
     /* every built-in patch is one of the repo XML's entries, line for line (make_xml.py made both) */
     free(b);
     printf("repo XML: %d entries\n", n);
@@ -143,6 +152,12 @@ static int first_line(const char *xml, struct xp_line *l, char *why) {
         return -1;
     size_t lp = e.body;
     return xp_next_line(xml, e.body_end, &lp, l, why, XP_WHY_MAX);
+}
+static int first_entry_line(const char *xml, struct xp_entry *e, struct xp_line *l, char *why) {
+    if (!one_entry(xml, e))
+        return -1;
+    size_t lp = e->body;
+    return xp_entry_line(e, xml, &lp, l, why, XP_WHY_MAX);
 }
 #define ENTRY(attrs, lines) "<Patch><Metadata " attrs "><PatchList>" lines "</PatchList></Metadata></Patch>"
 static void test_edges(void) {
@@ -212,6 +227,39 @@ static void test_edges(void) {
     CHECK(a.id == c.id, "the note does not change the id");
     one_entry(ENTRY("Name=\"x\"", "<Line Type=\"bytes\" Address=\"0x500000\" Value=\"91\"/>"), &c);
     CHECK(a.id != c.id, "a changed value changes the id");
+    /* ImageBase (PS Patch System files that give addresses relative to 0): moved to the usual base 0x400000 */
+    CHECK(first_entry_line(ENTRY("Name=\"ib\" ImageBase=\"0x00000000\"",
+                                 "<Line Type=\"bytes\" Address=\"0x00a724cd\" Value=\"90\"/>"),
+                           &e, &l, why) == XP_LINE_OK &&
+              e.imagebase == 0 && l.addr == 0x00e724cdu && !e.bad,
+          "ImageBase 0: %#x (imagebase %#x)", l.addr, e.imagebase);
+    CHECK(first_line(ENTRY("Name=\"ib\" ImageBase=\"0x00000000\"",
+                           "<Line Type=\"bytes\" Address=\"0x00a724cd\" Value=\"90\"/>"),
+                     &l, why) == XP_LINE_OK &&
+              l.addr == 0x00a724cdu,
+          "xp_next_line still gives the address as written");
+    one_entry(ENTRY("Name=\"ib\" ImageBase=\"0x0\"", "<Line Type=\"bytes\" Address=\"0x00a724cd\" Value=\"90\"/>"), &a);
+    one_entry(ENTRY("Name=\"ib\"", "<Line Type=\"bytes\" Address=\"0x00e724cd\" Value=\"90\"/>"), &c);
+    CHECK(a.id == c.id, "the same patch with ImageBase 0 has the id of the one at the usual base");
+    one_entry(ENTRY("Name=\"x\" ImageBase=\"0x400000\"", "<Line Type=\"bytes\" Address=\"0x500000\" Value=\"90\"/>"),
+              &c);
+    one_entry(ENTRY("Name=\"x\"", "<Line Type=\"bytes\" Address=\"0x500000\" Value=\"90\"/>"), &a);
+    CHECK(a.id == c.id && c.imagebase == XP_BASE && a.imagebase == XP_BASE,
+          "ImageBase 0x400000 is the same as none (ids %08x %08x)", a.id, c.id);
+    CHECK(first_entry_line(ENTRY("Name=\"ib\" ImageBase=\"0x800000\"",
+                                 "<Line Type=\"bytes\" Address=\"0x00500000\" Value=\"90\"/>"),
+                           &e, &l, why) == XP_LINE_BAD &&
+              strstr(why, "below its ImageBase") && e.bad,
+          "an address below its ImageBase: %s", why);
+    CHECK(first_entry_line(ENTRY("Name=\"ib\" ImageBase=\"0x0\"",
+                                 "<Line Type=\"bytes\" Address=\"0xfffff000\" Value=\"90\"/>"),
+                           &e, &l, why) == XP_LINE_BAD &&
+              e.bad,
+          "an address moved past 4 GiB");
+    CHECK(one_entry(ENTRY("Name=\"ib\" ImageBase=\"zz\"", "<Line Type=\"bytes\" Address=\"0x500000\" Value=\"90\"/>"),
+                    &e) == 1 &&
+              e.bad && strstr(e.why, "ImageBase"),
+          "ImageBase that is not a number: %s", e.why);
     CHECK(one_entry("<Patch><Metadata Name=\"u\"><PatchList><Line Type=\"bytes\" Address=\"0x500000\" Value=\"90\"/>",
                     &e) == 1 &&
               e.bad,
@@ -252,6 +300,8 @@ static void test_apply(const char *repo_xml) {
     snprintf(g_ours, sizeof(g_ours), "%s/patches", g_dir);
     snprintf(g_list, sizeof(g_list), "%s/list.txt", g_dir);
     snprintf(g_flag, sizeof(g_flag), "%s/xml-", g_dir);
+    snprintf(g_allow, sizeof(g_allow), "%s/allow-weather-fix", g_dir);
+    snprintf(g_allow_res, sizeof(g_allow_res), "%s/allow-res-patches", g_dir);
     mkdir(g_ours, 0777);
     size_t len;
     char *x = slurp(repo_xml, &len);
@@ -260,9 +310,27 @@ static void test_apply(const char *repo_xml) {
     const int nb = gp_index("noblur");
     char blur[160];
     snprintf(blur, sizeof(blur), "<Line Type=\"bytes\" Address=\"%#x\" Value=\"ffff\"/>", GP_PATCHES[nb].lines[0].addr);
+    char blur0[160]; /* the same line at ImageBase 0 */
+    snprintf(blur0, sizeof(blur0), "<Line Type=\"bytes\" Address=\"%#x\" Value=\"ffff\"/>",
+             GP_PATCHES[nb].lines[0].addr - GP_BASE);
     char cave[160];
     snprintf(cave, sizeof(cave), "<Line Type=\"bytes\" Address=\"%#x\" Value=\"cc\"/>", FP_CAVE_VA + GP_BASE + 0x10);
-    char a[4096];
+    /* long lines (v0.5.1): a 200-byte code line plus a jump, and an entry whose 100-byte line fails mid-write */
+    char hex200[401], hex100[201];
+    for (int i = 0; i < 200; i++)
+        snprintf(hex200 + 2 * i, 3, "%02x", (i * 7 + 1) & 0xff);
+    for (int i = 0; i < 100; i++)
+        snprintf(hex100 + 2 * i, 3, "%02x", 0xc0 | (i & 0x3f));
+    char longs[1200];
+    snprintf(longs, sizeof(longs),
+             "<Metadata Name=\"Long\" AppVer=\"01.002.001\"><PatchList>"
+             "<Line Type=\"bytes\" Address=\"0x00800000\" Value=\"%s\"/>"
+             "<Line Type=\"bytes\" Address=\"0x00800400\" Value=\"e9\"/></PatchList></Metadata>\n"
+             "<Metadata Name=\"Fails\" AppVer=\"01.002.001\"><PatchList>"
+             "<Line Type=\"bytes\" Address=\"0x00900000\" Value=\"aa\"/>"
+             "<Line Type=\"bytes\" Address=\"0x00900100\" Value=\"%s\"/></PatchList></Metadata>\n",
+             hex200, hex100);
+    char a[8192];
     snprintf(a, sizeof(a),
              "<Patch><TitleID><ID>PPSA38500</ID></TitleID>\n"
              "<Metadata Name=\"Good\" AppVer=\"01.002.001\" AppElf=\"eboot.bin\"><PatchList>"
@@ -283,10 +351,19 @@ static void test_apply(const char *repo_xml) {
              "<Line Type=\"bytes\" Address=\"0x045ec831\" Value=\"9090909090909090\" />"
              "<Line Type=\"bytes\" Address=\"0x04373ef3\" Value=\"9090909090909090\" />"
              "<Line Type=\"bytes\" Address=\"0x0afab4a0\" Value=\"3ec3ae39\" /></PatchList></Metadata>\n"
+             /* ImageBase 0 (addresses relative to 0): written 0x400000 higher than written, and checked there */
+             "<Metadata Name=\"Base zero\" AppVer=\"01.002.001\" ImageBase=\"0x00000000\"><PatchList>"
+             "<Line Type=\"bytes\" Address=\"0x00a80000\" Value=\"77\"/></PatchList></Metadata>\n"
+             "<Metadata Name=\"Base zero blur\" AppVer=\"01.002.001\" ImageBase=\"0x0\"><PatchList>%s</PatchList></Metadata>\n"
              "<Metadata Name=\"Other elf\" AppVer=\"01.002.001\" AppElf=\"libfoo.prx\"><PatchList>"
              "<Line Type=\"bytes\" Address=\"0x00700000\" Value=\"55\"/></PatchList></Metadata>\n"
+             "%s"
+             /* v0.6 TEST 3: a Weather fix (its code in the padding, its hook at 0x0191bf25) */
+             "<Metadata Name=\"Weather\" AppVer=\"01.002.001\"><PatchList>"
+             "<Line Type=\"bytes\" Address=\"0x0936a400\" Value=\"803d49c9820400\"/>"
+             "<Line Type=\"bytes\" Address=\"0x0191bf25\" Value=\"e9d6e4a407cccc\"/></PatchList></Metadata>\n"
              "</Patch>\n",
-             cave, blur);
+             cave, blur, blur0, longs);
     char p[400];
     snprintf(p, sizeof(p), "%s/a.xml", g_ours);
     put(p, a);
@@ -296,17 +373,57 @@ static void test_apply(const char *repo_xml) {
 
     up_load();
     CHECK(up_nfiles == 2, "files read %d (the other game's is skipped)", up_nfiles);
-    CHECK(up_n == 9 + 9, "entries %d (9 + 10, the duplicate once)", up_n);
+    CHECK(up_n == 16 + 14, "entries %d (16 + 14: the duplicate once, Weather and the two ImageBase 0 included)", up_n);
+    /* v0.6 TEST 3: the Weather fix (its hook at 0x0191bf25) is unavailable by default, with the reason */
+    CHECK(find("Weather") && find("Weather")->state == UP_NA && strcmp(find("Weather")->why, UP_CRASH_WHY) == 0,
+          "Weather: unavailable by default (%d \"%s\")", find("Weather") ? find("Weather")->state : -1,
+          find("Weather") ? find("Weather")->why : "");
     CHECK(find("Not ours") == NULL, "another game's entry listed");
     CHECK(find("Old version") && find("Old version")->state == UP_NA, "old version is unavailable");
     CHECK(find("Mask") && find("Mask")->state == UP_NA && strstr(find("Mask")->why, "not supported"), "mask");
     CHECK(find("Other elf") && find("Other elf")->state == UP_NA, "another elf is unavailable");
     CHECK(up_want == 0, "nothing switched on yet");
-    const char *on[] = {"Good", "Cave", "Blur clash", "Overlap good", "Old version", "Mask", "Outside", "Noop", "60 FPS"};
+    const char *on[] = {"Good", "Cave", "Blur clash", "Overlap good", "Old version", "Mask", "Outside", "Noop", "60 FPS",
+                        "Long", "Fails", "Weather", "Base zero", "Base zero blur"};
     for (size_t i = 0; i < sizeof(on) / sizeof(on[0]); i++)
         switch_on(on[i]);
     up_load();
-    CHECK(up_want == 7, "switched on and usable: %d (7 expected)", up_want);
+    CHECK(up_want == 10, "switched on and usable: %d (10 expected: \"60 FPS\" is a frame-rate entry)", up_want);
+    /* the allow switch makes the Weather fix usable again (it is switched on above), and gone again without it */
+    mkdir(g_allow, 0777);
+    up_load();
+    CHECK(find("Weather") && find("Weather")->state == UP_WANT && up_want == 11, "Weather: usable with the allow switch (%d, want %d)",
+          find("Weather") ? find("Weather")->state : -1, up_want);
+    rmdir(g_allow);
+    up_load();
+    CHECK(find("Weather") && find("Weather")->state == UP_NA && up_want == 10, "Weather: unavailable again (want %d)", up_want);
+    /* V0.9 TEST 7: entries that set the frame rate, the output size or the render share are unavailable - the mod sets
+     * these (the PS Patch System file here is the repo's XML: its frame-rate and PSSR scale entries are such entries) */
+    static const char *const RES[] = {"60 FPS", "Full refresh (60 Hz: 60 cap, 120 Hz: uncapped)", "Locked 40 FPS (120 Hz)",
+                                      "PSSR scale 35 % (1344x756 at 4K)"};
+    for (size_t i = 0; i < sizeof(RES) / sizeof(RES[0]); i++) {
+        const struct up_ent *r = find(RES[i]);
+        CHECK(r && r->state == UP_NA && strcmp(r->why, UP_RES_WHY) == 0, "%s: unavailable (%d \"%s\")", RES[i],
+              r ? r->state : -1, r ? r->why : "");
+    }
+    static const char *const NOT_RES[] = {"Motion blur off (cleaner generated frames)", "PSSR off (frame generation on backports that keep PSSR)",
+                                          "PSSR jitter 128 phases (for PSSR 35 %)", "PS5 preset on PS5 Pro with TAA", "Good"};
+    for (size_t i = 0; i < sizeof(NOT_RES) / sizeof(NOT_RES[0]); i++) {
+        const struct up_ent *r = find(NOT_RES[i]);
+        CHECK(r && strcmp(r->why, UP_RES_WHY) != 0, "%s: not a resolution / frame-rate entry (%d \"%s\")", NOT_RES[i],
+              r ? r->state : -1, r ? r->why : "");
+    }
+    /* so no player entry writes the game's frame step, and "40 LOCK" goes on by itself with 120 Hz FORCED (patches.inc) */
+    CHECK(up_wants_site(0x0afab4a0u, 4) == 0, "the frame step is not written by a player entry (no allow switch)");
+    /* the allow switch makes them usable again; it stays for the rest of this test (the apply checks write "60 FPS") */
+    mkdir(g_allow_res, 0777);
+    up_load();
+    CHECK(find("60 FPS") && find("60 FPS")->state == UP_WANT && up_want == 11, "60 FPS: usable with the allow switch (%d, want %d)",
+          find("60 FPS") ? find("60 FPS")->state : -1, up_want);
+    /* 0.6: a switched-on frame-rate entry ("60 FPS" writes the game's frame step) keeps "40 LOCK" from going on by
+     * itself with 120 Hz FORCED (patches.inc) */
+    CHECK(up_wants_site(0x0afab4a0u, 4) == 1, "the frame step is written by a switched-on entry");
+    CHECK(up_wants_site(0x0afab4a4u, 4) == 0, "nothing switched on writes just past the frame step");
 
     g_mem = mmap(NULL, VA_EBOOT_END, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     CHECK(g_mem != MAP_FAILED, "mmap");
@@ -315,15 +432,33 @@ static void test_apply(const char *repo_xml) {
     const uintptr_t base = (uintptr_t)g_mem;
     int want[GP_COUNT] = {0};
     want[nb] = 1; /* motion blur off is on at this launch */
+    g_fail_va = 0x500100 + 70; /* "Fails": its 100-byte line's second piece cannot be written (once) */
     up_apply(1, base, want);
     struct up_ent *u;
     u = find("Good");
     CHECK(u->state == UP_APPLIED && memcmp(g_mem + 0x100000, "\x11\x22\x33\x44", 4) == 0, "Good: state %d", u->state);
+    /* v0.6: the text padding is open to the players' entries - frame generation's own code goes around them (cave.inc) */
     u = find("Cave");
-    CHECK(u->state == UP_SKIPPED && strstr(u->why, "code cave") && g_mem[FP_CAVE_VA + 0x10] == 0, "Cave: %d %s",
-          u->state, u->why);
+    CHECK(u->state == UP_APPLIED && g_mem[FP_CAVE_VA + 0x10] == 0xcc, "Cave: %d %s", u->state, u->why);
+    { /* and its line is among the ranges frame generation keeps clear of (up_written_ranges, cave.inc) */
+        uint32_t va[64], len[64];
+        const int n = up_written_ranges(va, len, 64);
+        int seen = 0;
+        for (int i = 0; i < n; i++)
+            seen |= va[i] == FP_CAVE_VA + 0x10 && len[i] == 1;
+        CHECK(seen, "the written ranges hold the Cave entry's line (%d ranges)", n);
+    }
     u = find("Blur clash");
     CHECK(u->state == UP_SKIPPED && strstr(u->why, "built-in"), "Blur clash: %d %s", u->state, u->why);
+    /* ImageBase 0: written at its real place (0x400000 above the number in the file), not 4 MiB below it, and its
+     * lines meet the same checks there (the built-in motion-blur patch is on) */
+    u = find("Base zero");
+    CHECK(u->state == UP_APPLIED && g_mem[0xa80000] == 0x77 && g_mem[0x680000] == 0, "Base zero: %d %s (at %02x, 4 MiB below %02x)",
+          u->state, u->why, g_mem[0xa80000], g_mem[0x680000]);
+    CHECK(strstr(g_out, "its ImageBase is 0: the addresses below are moved to the usual base 0x400000"),
+          "the log says the addresses were moved");
+    u = find("Base zero blur");
+    CHECK(u->state == UP_SKIPPED && strstr(u->why, "built-in"), "Base zero blur: %d %s", u->state, u->why);
     u = find("Overlap good");
     CHECK(u->state == UP_SKIPPED && strstr(u->why, "overlaps your \"Good\"") && g_mem[0x100002] == 0x33,
           "Overlap good: %d %s", u->state, u->why);
@@ -335,6 +470,19 @@ static void test_apply(const char *repo_xml) {
     CHECK(u->state == UP_APPLIED && g_mem[0x045ec831 - GP_BASE] == 0x90 && g_mem[0x0afab4a0 - GP_BASE] == 0x3e,
           "60 FPS: %d %s", u->state, u->why);
     CHECK(find("Old version")->state == UP_NA && g_mem[0x300000] == 0, "an unavailable entry stays unwritten");
+    /* v0.5.1: a line over 64 bytes goes in (in pieces), and a failed write leaves nothing of its entry behind */
+    u = find("Long");
+    int long_ok = u && u->state == UP_APPLIED && g_mem[0x400400] == 0xe9;
+    for (int i = 0; long_ok && i < 200; i++)
+        long_ok = g_mem[0x400000 + i] == ((i * 7 + 1) & 0xff);
+    CHECK(long_ok, "Long: a 200-byte line written whole (state %d %s)", u ? u->state : -1, u ? u->why : "");
+    u = find("Fails");
+    int clean = g_mem[0x500000] == 0;
+    for (int i = 0; clean && i < 100; i++)
+        clean = g_mem[0x500100 + i] == 0;
+    CHECK(u && u->state == UP_SKIPPED && strstr(u->why, "nothing of it was kept") && clean,
+          "Fails: rolled back (state %d, %s, memory clean %d)", u ? u->state : -1, u ? u->why : "", clean);
+    CHECK(g_fail_va == 0, "the injected write failure was hit");
 
     up_write_list();
     size_t ll = 0;
@@ -344,7 +492,7 @@ static void test_apply(const char *repo_xml) {
         lines += list[i] == '\n';
     CHECK(lines == 1 + up_n, "list lines %d", lines);
     CHECK(list && strstr(list, "\tapplied\tps5-fg-patches/a.xml\tGood\t"), "list: Good applied");
-    CHECK(list && strstr(list, "\tskipped\tps5-fg-patches/a.xml\tCave\t\tline 1"), "list: Cave skipped");
+    CHECK(list && strstr(list, "\tapplied\tps5-fg-patches/a.xml\tCave\t"), "list: Cave applied (v0.6)");
     CHECK(list && strstr(list, "\tna\tps5-fg-patches/a.xml\tOld version\t"), "list: Old version na");
     CHECK(list && strstr(list, "\tapplied\txml_prospero/PPSA38500.xml\t60 FPS\t"), "list: 60 FPS from the PS file");
     free(list);
